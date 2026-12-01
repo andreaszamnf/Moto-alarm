@@ -226,6 +226,43 @@ test('lost-contact warning is off by default and fires once when enabled', async
   assert.equal(await checkOffline({ store, now: late + min(40) + min(360 + 61), notify }), true, 're-armed after contact');
 });
 
+test('why 4G reports failed (netlog, firmware 1.9.1) is kept until something newer comes', async () => {
+  const { store, report } = setup();
+  const t = (ms) => Math.round(ms / 1000);
+  await report(
+    {
+      reason: 'boot',
+      rst: 1,
+      nl: { n: 9, why: 'nonet', t1: t(T0 - min(180)), t2: t(T0 - min(20)), cut: 1, cutAt: t(T0 - min(181)), cutRst: 1, stuck: 2, stuckOk: 1 },
+    },
+    T0,
+  );
+  assert.deepEqual((await store.get('device')).netlog, {
+    n: 9,
+    why: 'nonet',
+    first: T0 - min(180),
+    last: T0 - min(20),
+    cut: 1,
+    cutAt: T0 - min(181),
+    cutRst: 1,
+    stuck: 2,
+    stuckOk: 1,
+    at: T0,
+  });
+  await report({ reason: 'checkin' }, T0 + min(15));
+  assert.equal((await store.get('device')).netlog.n, 9, 'kept');
+  // Times from before the board's clock was set (after a power cut) are left out, as are odd values.
+  await report({ reason: 'boot', nl: { cut: 1, cutAt: 120, cutRst: 9, why: 7, n: -3 } }, T0 + min(30));
+  const log = (await store.get('device')).netlog;
+  assert.equal(log.cut, 1);
+  assert.equal(log.cutAt, null);
+  assert.equal(log.cutRst, 9);
+  assert.equal(log.n, 0);
+  assert.equal(log.why, null);
+  await report({ reason: 'checkin', nl: {} }, T0 + min(45));
+  assert.equal((await store.get('device')).netlog.at, T0 + min(30), 'an empty one changes nothing');
+});
+
 test('device clock in the future is ignored in favour of server time', async () => {
   const { store, report } = setup();
   await report({ reason: 'parked', fix: { ...PARK, t: (T0 + min(600)) / 1000 } }, T0);

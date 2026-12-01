@@ -224,3 +224,110 @@ test('armed right after getting off: earlier movement in the ride report is no a
   const loud = await report({ reason: 'ride', moving: true, lastMove: t + 80 }, T0 + sec(85));
   assert.equal(loud.track, true);
 });
+
+// 2026-11-21 14:34 and 2026-11-27 11:56: a ride point came with its latitude cut to the whole degrees
+// ("37" for "3759.41…"), which the board read as 37/60 degrees: a line to the equator and back.
+const cut = (lat) => Math.trunc(lat) / 60;
+const glitch = (p) => [p[0], cut(p[1]), p[2], p[3]];
+const fixOf = (p) => ({ lat: p[1], lon: p[2], spd: p[3], t: p[0] });
+
+test('a GPS glitch among the ride points is left out, and the ride does not notice it', async () => {
+  const { store, report } = setup();
+  await report({ reason: 'motion', moving: true }, T0);
+  const pts = northPoints(T0 + sec(3), 8, 50);
+  pts[4] = glitch(pts[4]);
+  await report({ reason: 'ride', moving: true, fix: fixOf(pts[7]), pts }, T0 + sec(30));
+  const positions = await store.positions(T0, T0 + min(1));
+  assert.equal(positions.length, 7);
+  assert.ok(positions.every((p) => p.lat > 37), 'nothing near the equator');
+  assert.deepEqual((await store.get('device')).gpsGlitch, { n: 1, at: T0 + sec(30) });
+  const ride = await store.get('ride');
+  assert.ok(Math.abs(ride.m - 292) < 3, `21 s at 50 km/h, got ${ride.m}`);
+});
+
+test('a glitch as the newest point and fix: the map keeps the last true position', async () => {
+  const { store, report } = setup();
+  await report({ reason: 'motion', moving: true }, T0);
+  const pts = northPoints(T0 + sec(3), 5, 50);
+  pts[4] = glitch(pts[4]);
+  await report({ reason: 'ride', moving: true, fix: fixOf(pts[4]), pts }, T0 + sec(18));
+  assert.equal((await snapshot(store, T0 + sec(19))).position.lat, pts[3][1]);
+  assert.equal((await store.positions(T0, T0 + min(1))).length, 4);
+  assert.equal((await store.get('device')).gpsGlitch.n, 1, 'the point and the fix are one glitch');
+  // The next report goes on from the true position.
+  const next = northPoints(T0 + sec(18), 5, 50, pts[3][1] + (50 / 3.6 / 111_195) * 6);
+  await report({ reason: 'ride', moving: true, fix: fixOf(next[4]), pts: next }, T0 + sec(33));
+  assert.equal((await store.positions(T0, T0 + min(1))).length, 9);
+  assert.equal((await store.get('device')).gpsGlitch.n, 1);
+});
+
+test('a wrong position kept before the check does not shut out the true ones', async () => {
+  const { store, report } = setup();
+  await store.set('last_fix', { ts: T0, lat: cut(START.lat), lon: START.lon, acc: null, speed: 0 });
+  const pts = northPoints(T0 + sec(3), 5, 50);
+  await report({ reason: 'ride', moving: true, fix: fixOf(pts[4]), pts }, T0 + sec(18));
+  assert.equal((await store.positions(T0, T0 + min(1))).length, 5, 'the points agree with each other');
+  assert.equal((await snapshot(store, T0 + sec(19))).position.lat, pts[4][1]);
+});
+
+test('armed: a glitch in a single fix sounds no "moved" alarm and does not move the bike on the map', async () => {
+  const { store, report } = setup();
+  const t = (ms) => Math.floor(ms / 1000);
+  await report({ reason: 'boot', fix: { lat: START.lat, lon: START.lon, acc: 8, t: t(T0) } }, T0);
+  await setArmed({ store, armed: true, now: T0 + sec(10) });
+  const res = await report({ reason: 'checkin', fix: { lat: cut(START.lat), lon: START.lon, acc: 8, t: t(T0 + min(5)) } }, T0 + min(5));
+  assert.equal(res.track, false);
+  const view = await snapshot(store, T0 + min(5));
+  assert.equal(view.alarm.active, false);
+  assert.equal(view.position.lat, START.lat);
+  assert.equal((await store.positions(T0, T0 + min(10))).length, 1);
+  // A true fix later: all as usual, and a real move still sounds the alarm.
+  await report({ reason: 'checkin', fix: { lat: START.lat, lon: START.lon, acc: 8, t: t(T0 + min(20)) } }, T0 + min(20));
+  assert.equal((await snapshot(store, T0 + min(20))).alarm.active, false);
+  const away = await report({ reason: 'checkin', fix: { lat: START.lat + 0.003, lon: START.lon, acc: 8, t: t(T0 + min(21)) } }, T0 + min(21));
+  assert.equal(away.track, true);
+  assert.equal((await snapshot(store, T0 + min(21))).alarm.reason, 'moved');
+});
+
+test('a wrong last position: the first true fix waits, the next one that agrees with it is believed', async () => {
+  const { store, report } = setup();
+  const t = (ms) => Math.floor(ms / 1000);
+  await store.set('last_fix', { ts: T0, lat: cut(START.lat), lon: START.lon, acc: null, speed: 0 });
+  await report({ reason: 'track', fix: { lat: START.lat, lon: START.lon, acc: 8, t: t(T0 + sec(30)) } }, T0 + sec(30));
+  assert.equal((await snapshot(store, T0 + sec(31))).position.lat, cut(START.lat), 'one fix against the last position: held back');
+  await report({ reason: 'track', fix: { lat: START.lat + 0.001, lon: START.lon, acc: 8, t: t(T0 + sec(60)) } }, T0 + sec(60));
+  assert.equal((await snapshot(store, T0 + sec(61))).position.lat, START.lat + 0.001, 'two that agree: the bike is there');
+  await report({ reason: 'track', fix: { lat: START.lat + 0.002, lon: START.lon, acc: 8, t: t(T0 + sec(90)) } }, T0 + sec(90));
+  assert.equal((await snapshot(store, T0 + sec(91))).position.lat, START.lat + 0.002);
+});
+
+test('parked for days: a glitch in the first fix waits for another, which the board is asked for', async () => {
+  const { store, report } = setup();
+  const t = (ms) => Math.floor(ms / 1000);
+  const days = 2 * 86_400_000; // at 300 km/h two days reach anywhere: the 100 km ceiling decides
+  await report({ reason: 'parked', fix: { lat: START.lat, lon: START.lon, acc: 8, t: t(T0) } }, T0);
+  await setArmed({ store, armed: true, now: T0 + min(1) });
+  const held = await report({ reason: 'locate', fix: { lat: cut(START.lat), lon: START.lon, acc: 8, t: t(T0 + days) } }, T0 + days);
+  assert.equal(held.track, false, 'no "moved" alarm thousands of kilometres off');
+  assert.equal(held.locate, true, 'the board is asked for another position');
+  assert.equal((await snapshot(store, T0 + days)).position.lat, START.lat);
+  const settled = await report({ reason: 'locate', fix: { lat: START.lat, lon: START.lon, acc: 8, t: t(T0 + days + min(16)) } }, T0 + days + min(16));
+  assert.equal(settled.track, false);
+  assert.equal(settled.locate, false, 'answered');
+});
+
+test('the bike really went far while the board had no GPS: believed once a second fix agrees', async () => {
+  const { store, report } = setup();
+  const t = (ms) => Math.floor(ms / 1000);
+  await report({ reason: 'parked', fix: { lat: START.lat, lon: START.lon, acc: 8, t: t(T0) } }, T0);
+  await setArmed({ store, armed: true, now: T0 + min(1) });
+  const far = { lat: START.lat + 1.5, lon: START.lon, acc: 8 }; // about 167 km north, hours later
+  const first = await report({ reason: 'boot', fix: { ...far, t: t(T0 + min(300)) } }, T0 + min(300));
+  assert.equal(first.track, false, 'one fix that far is not enough');
+  assert.equal(first.locate, true);
+  const second = await report({ reason: 'locate', fix: { ...far, lat: far.lat + 0.0002, t: t(T0 + min(316)) } }, T0 + min(316));
+  assert.equal(second.track, true, 'two that agree: the bike was taken');
+  const view = await snapshot(store, T0 + min(316));
+  assert.equal(view.alarm.reason, 'moved');
+  assert.equal(view.position.lat, far.lat + 0.0002);
+});

@@ -28,6 +28,7 @@
 #include "battery.h"
 #include "config.h"
 #include "modem.h"
+#include "netlog.h"
 #include "ota.h"
 #include "util.h"
 #include "wifinet.h"
@@ -296,6 +297,7 @@ String reportJson(const char* reason, const Fix* fix, bool moving, float tilt, b
       for (int16_t reason : wa.keptReason) kr.add(reason);
     }
   }
+  netlogAdd(doc);  // what went wrong over 4G since a report last got through, kept in flash (1.9.1)
   if (st.checkInS) doc["checkin"] = st.checkInS;  // the server expects to hear from it this often
   if (st.lowPower) doc["eco"] = true;             // it keeps «Χαμηλή κατανάλωση»
   doc["fw"] = FIRMWARE_VERSION;
@@ -333,18 +335,33 @@ Reply sendReport(const char* reason, const Fix* fix, bool moving, float tilt) {
     }
     viaWifi = status >= 0;
   }
-  if (status < 0 && modem.powerOn() && modem.waitForNetwork(SIM_APN, REGISTER_TIMEOUT_MS)) {
-    useModemVoltage(battery, modem.readVoltageMv());
-    const String json = reportJson(reason, fix, moving, tilt, false);
-    Serial.printf("-> %s\n", json.c_str());
-    status = modem.post(SERVER_URL, DEVICE_KEY, json, body);
-    Serial.printf("<- %d %s\n", status, body.c_str());
+  // Over 4G: how it went is kept in flash (netlog), and a report under way is marked there on the
+  // battery, so a power cut in the middle shows up with the next report that gets through (1.9.1).
+  const bool over4g = status < 0;
+  char why[28] = "";
+  if (over4g) {
+    netlogStart(!battery.usb, clockNow());
+    if (!modem.powerOn()) {
+      strlcpy(why, modem.powerNote()[0] ? modem.powerNote() : "power", sizeof why);
+    } else if (!modem.waitForNetwork(SIM_APN, REGISTER_TIMEOUT_MS)) {
+      strlcpy(why, modem.simReady() ? "nonet" : "nosim", sizeof why);
+    } else {
+      useModemVoltage(battery, modem.readVoltageMv());
+      const String json = reportJson(reason, fix, moving, tilt, false);
+      Serial.printf("-> %s\n", json.c_str());
+      status = modem.post(SERVER_URL, DEVICE_KEY, json, body);
+      Serial.printf("<- %d %s\n", status, body.c_str());
+      if (status != 200) snprintf(why, sizeof why, "http %d %s", status, modem.postWhy());
+    }
   }
   JsonDocument doc;
   if (status != 200 || deserializeJson(doc, body)) {
     if (st.failures < 255) st.failures++;
+    if (over4g) netlogEnd(false, why[0] ? why : "body", clockNow());
     return reply;
   }
+  if (over4g) netlogEnd(true, nullptr, clockNow());
+  netlogSent();  // what it carried of the netlog has arrived
   reply.ok = true;
   dropSentRidePoints();   // they have arrived
   modem.clearPostNote();  // and so has what it said about the last request that went wrong
@@ -1123,7 +1140,10 @@ void runOnce() {
   modem.begin();
 
   const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
-  if (cause == ESP_SLEEP_WAKEUP_UNDEFINED) restartReason = static_cast<uint8_t>(esp_reset_reason());
+  if (cause == ESP_SLEEP_WAKEUP_UNDEFINED) {
+    restartReason = static_cast<uint8_t>(esp_reset_reason());
+    netlogBoot(restartReason);  // a report over 4G under way when the power went (1.9.1)
+  }
   // A new program starts afresh: it has to report at once to prove it works (see firstStart).
   const bool fresh = st.magic != STATE_MAGIC || firmwareOnTrial();
   if (fresh) resetState();

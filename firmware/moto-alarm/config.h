@@ -2,7 +2,7 @@
 #pragma once
 #include <Arduino.h>
 
-#define FIRMWARE_VERSION "1.9.0"
+#define FIRMWARE_VERSION "1.9.2"
 
 // Modem pins, as in LilyGO's utilities.h for LILYGO_SIM7600X.
 constexpr int MODEM_RX_PIN = 26;      // the ESP32 receives from the modem here
@@ -10,6 +10,9 @@ constexpr int MODEM_TX_PIN = 27;      // the ESP32 sends to the modem here
 constexpr int MODEM_PWRKEY_PIN = 4;
 constexpr int MODEM_FLIGHT_PIN = 25;  // HIGH: radio on, LOW: flight mode
 constexpr int MODEM_DTR_PIN = 32;     // LOW keeps the modem awake
+// HIGH while the modem is on, asleep or not, answering or not (LilyGO's pin map for the T-SIM7600,
+// LilyGo-Modem-Series utilities.h). Used from 1.9.1 to tell a modem that is off from one that is stuck.
+constexpr int MODEM_STATUS_PIN = 34;
 constexpr int BATTERY_ADC_PIN = 35;   // battery voltage through a 1:2 divider
 constexpr int LED_PIN = 12;
 

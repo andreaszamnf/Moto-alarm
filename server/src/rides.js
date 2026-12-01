@@ -39,6 +39,33 @@ export function normalizePoints(pts, now) {
   return out.filter((p, i) => i === 0 || p.ts !== out[i - 1].ts);
 }
 
+// GPS glitches. Twice a ride point came with its latitude cut to the whole degrees, "37" for
+// "3759.41…": the board read 37/60 = 0.617°, and the map drew a line to the equator and back
+// (2026-11-21 14:34 and 2026-11-27 11:56, among 12,727 points; the longitude was right). A misread
+// lands hundreds of kilometres off, so a point the bike cannot have reached in the time since the one
+// before, at MAX_KMH plus room for the GPS's own error, is left out. Parked, the board takes no GPS for
+// hours, and in hours 300 km/h reaches anywhere: further than MAX_JUMP_M always waits for a second
+// point that agrees.
+const GLITCH_SLACK_M = 1000;
+const MAX_JUMP_M = 100_000;
+export const reachable = (a, b) =>
+  distanceM(a, b) <= Math.min(MAX_JUMP_M, GLITCH_SLACK_M + (MAX_KMH / 3.6) * (Math.abs(b.ts - a.ts) / 1000));
+
+/**
+ * Leaves out the points the bike cannot have been at: too far from the point before, or from `before`
+ * (the last position kept) for the first one. A jump stands when the next point agrees with it and
+ * not with the one before: then that one was the odd one out, and it must not shut out the rest.
+ */
+export function dropGlitches(points, before = null) {
+  const out = [];
+  for (const [i, p] of points.entries()) {
+    const prev = out.at(-1) ?? before;
+    const next = points[i + 1];
+    if (!prev || reachable(prev, p) || (next && reachable(p, next) && !reachable(prev, next))) out.push(p);
+  }
+  return out;
+}
+
 // Adds one point to the ride: distance and time only while moving, so a red light or the GPS
 // wandering around a standing bike adds nothing.
 function addPoint(ride, p) {

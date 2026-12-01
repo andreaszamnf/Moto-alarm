@@ -16,6 +16,7 @@ const random = (bytes) => Buffer.from(crypto.getRandomValues(new Uint8Array(byte
 const { privateJwk } = await generateVapidKeys();
 const deviceKey = random(32);
 
+mkdirSync(dirname(secretsFile), { recursive: true }); // a fresh clone has no .secrets/
 writeFileSync(secretsFile, JSON.stringify({ TOKEN_SECRET: random(48), DEVICE_KEY: deviceKey, VAPID_PRIVATE_JWK: JSON.stringify(privateJwk) }));
 mkdirSync(dirname(deviceKeyFile), { recursive: true });
 writeFileSync(deviceKeyFile, `${deviceKey}\n`);

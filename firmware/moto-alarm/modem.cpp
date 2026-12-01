@@ -4,6 +4,7 @@
 #include <math.h>
 
 #include "config.h"
+#include "netlog.h"
 #include "util.h"
 
 namespace {
@@ -114,6 +115,7 @@ void Modem::begin() {
   for (const int pin : {MODEM_PWRKEY_PIN, MODEM_FLIGHT_PIN, MODEM_DTR_PIN}) {
     gpio_hold_dis(static_cast<gpio_num_t>(pin));
   }
+  pinMode(MODEM_STATUS_PIN, INPUT);  // an input-only pin, driven by the modem
   port_.setRxBufferSize(4096);  // room for one 2 KB piece of a firmware download
   port_.begin(115200, SERIAL_8N1, MODEM_RX_PIN, MODEM_TX_PIN);
 }
@@ -256,24 +258,48 @@ void Modem::holdPins(bool dtrHigh) {
   gpio_deep_sleep_hold_en();
 }
 
+bool Modem::statusOn() const { return digitalRead(MODEM_STATUS_PIN) == HIGH; }
+
 bool Modem::powerOn() {
   if (on_) return true;
+  powerNote_[0] = '\0';
+  simReady_ = false;
   digitalWrite(MODEM_FLIGHT_PIN, HIGH);
   digitalWrite(MODEM_DTR_PIN, LOW);  // wakes a sleeping modem and keeps it awake
   pause(100);
+  const bool wasOn = statusOn();
+  Serial.printf("modem: status %s\n", wasOn ? "on" : "off");
 
   // The modem is often still on: asleep on the network, or after a restart of the ESP32.
   // Pressing the key then would switch it off.
   bool up = answers(3);
+  if (!up && wasOn) up = answers(6);  // on: a few seconds more to wake from its sleep
   warm_ = up;
   if (warm_) Serial.println("modem: awake, still on the network");
+  // On but silent: stuck. A short press only switches on a modem that is off, so up to 1.9.0 a stuck
+  // one stayed so until the board's power was cut. On 2026-11-28 the board did not reach the server
+  // from 14:46 until it started afresh on the PC at 17:36, at a spot with a good signal, and the
+  // bike's power at 16:18 brought nothing either; why is not known, and this is one cause the
+  // firmware could not get out of. Held down for 3 s the key switches the modem off whatever it is
+  // doing; then it starts as usual.
+  bool restarted = false;
+  if (!up && statusOn()) {
+    Serial.println("modem: on but not answering, switching it off");
+    forceOff();
+    restarted = true;
+  }
   for (uint8_t attempt = 0; !up && attempt < 2; attempt++) {
     Serial.println("modem: power on");
     pressPowerKey(500);
     up = answers(40);  // it takes up to ~15 s to start
   }
+  if (restarted) {
+    strlcpy(powerNote_, up ? "stuck-ok" : "stuck", sizeof powerNote_);
+    netlogStuck(up);
+  }
   if (!up) {
     Serial.println("modem: no answer");
+    if (!restarted) strlcpy(powerNote_, "silent", sizeof powerNote_);
     return false;
   }
   on_ = true;
@@ -286,7 +312,10 @@ bool Modem::powerOn() {
   for (uint8_t i = 0; i < 10; i++) {
     String reply;
     command("+CPIN?", 2000, "OK", &reply);
-    if (reply.indexOf("READY") >= 0) return true;
+    if (reply.indexOf("READY") >= 0) {
+      simReady_ = true;
+      return true;
+    }
     if (reply.indexOf("SIM PIN") >= 0) {
       // Entering a wrong PIN on every wake would lock the SIM, so a PIN is not supported.
       Serial.println("modem: the SIM asks for a PIN. Turn the PIN off in a phone.");
@@ -338,7 +367,9 @@ void Modem::powerOff() {
   pause(100);
   // After a restart, or when it slept through this wake, `on_` is false although the modem is
   // on, so ask it.
-  if (on_ || answers(2)) {
+  bool talking = on_ || answers(2);
+  if (!talking && statusOn()) talking = answers(4);  // asleep: a few seconds more to wake
+  if (talking) {
     gpsOff();
     command("+CPOF", 3000);
     bool off = false;
@@ -348,12 +379,34 @@ void Modem::powerOff() {
     }
     if (!off) {
       Serial.println("modem: forcing power off");
-      pressPowerKey(3000);
+      forceOff();
     }
-    on_ = false;
-    gps_ = false;
+  } else if (statusOn()) {
+    // On but silent (stuck): up to 1.9.0 it stayed on, drawing current, until the board's power was
+    // cut (1.9.1).
+    Serial.println("modem: on but not answering, switching it off");
+    forceOff();
   }
+  on_ = false;
+  gps_ = false;
   holdPins(false);
+}
+
+// Held down for 3 s the power key switches the modem off, also when it no longer answers. It
+// takes a few seconds to shut down; its STATUS line says when it is off.
+void Modem::forceOff() {
+  for (const uint32_t hold : {3000UL, 12000UL}) {
+    // The 3 s press asks the modem's own program to shut down. One whose program has hung may not
+    // act on it; held for longer, its power chip switches it off by itself (1.9.2).
+    pressPowerKey(hold);
+    const uint32_t start = millis();
+    while (statusOn() && millis() - start < 30000) pause(250);
+    Serial.printf("modem: %s %lu s after a %lu s press\n", statusOn() ? "still on" : "off",
+                  static_cast<unsigned long>((millis() - start) / 1000), static_cast<unsigned long>(hold / 1000));
+    if (!statusOn()) break;
+  }
+  on_ = false;
+  gps_ = false;
 }
 
 bool Modem::registered() {
@@ -492,7 +545,11 @@ bool Modem::openHttp() {
 
 int Modem::post(const char* url, const char* bearer, const String& json, String& response) {
   response = "";
-  if (!on_ || !openHttp()) return -1;
+  postWhy_[0] = '\0';
+  if (!on_ || !openHttp()) {
+    strlcpy(postWhy_, "nohttp", sizeof postWhy_);
+    return -1;
+  }
 
   int status = -1;
   String reply;
@@ -529,6 +586,9 @@ int Modem::post(const char* url, const char* bearer, const String& json, String&
     } else {
       snprintf(postNote_, sizeof postNote_, "none %lus %s", secs, odd.c_str());
     }
+    strlcpy(postWhy_, postNote_, sizeof postWhy_);
+  } else if (!sent) {
+    strlcpy(postWhy_, "setup", sizeof postWhy_);
   }
   command("+HTTPTERM", 2000);
   return status;

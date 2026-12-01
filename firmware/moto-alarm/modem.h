@@ -29,7 +29,15 @@ class Modem {
 
   void begin();
   bool isOn() const { return on_; }
+  // Switches the modem on, or wakes it. A modem that is on but does not answer (stuck) is switched
+  // off with a long press of its power key first, then on again (1.9.1).
   bool powerOn();
+  // Why the last powerOn() failed, or what it had to do: "stuck-ok" (it was stuck, and answers after
+  // the restart), "stuck" (it did not answer even then), "silent" (off, and did not start); "" otherwise.
+  const char* powerNote() const { return powerNote_; }
+  bool simReady() const { return simReady_; }  // the SIM answered READY at the last powerOn()
+  // The modem's STATUS line: high while it is on, asleep or not, answering or not.
+  bool statusOn() const;
   void powerOff();
   // Leaves the modem on the network in its low-power sleep while the ESP32 sleeps, so the next
   // report goes out in seconds instead of after a new search for the network.
@@ -53,6 +61,9 @@ class Modem {
   // what else the modem said while it waited; "" once cleared (1.9.0).
   const char* postNote() const { return postNote_; }
   void clearPostNote() { postNote_[0] = 0; }
+  // How the last post() went, for the netlog: "" (200), "nohttp" (the HTTP service did not start),
+  // "setup" (the request could not be set up), else the note above (1.9.1).
+  const char* postWhy() const { return postWhy_; }
   // GETs a binary answer over HTTPS into `out` (at most `max` bytes). Returns its length, or -1.
   int get(const String& url, const char* bearer, uint8_t* out, size_t max);
   // Why the last get() failed, in a few words ("" when it worked).
@@ -76,6 +87,7 @@ class Modem {
   bool registered();
   int readSignal();
   void pressPowerKey(uint32_t ms);
+  void forceOff();
   void holdPins(bool dtrHigh);
   void lteOnly();
   String readBody(int length);
@@ -87,6 +99,9 @@ class Modem {
   char note_[64] = "";
   char framing_[48] = "";
   char postNote_[72] = "";
+  char powerNote_[12] = "";
+  char postWhy_[24] = "";
+  bool simReady_ = false;
   bool on_ = false;
   bool gps_ = false;
   bool warm_ = false;

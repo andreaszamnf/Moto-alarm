@@ -35,7 +35,7 @@
 - **Pushover** (προαιρετικό, εφάπαξ λίγα ευρώ): ο δυνατός συναγερμός που ακούγεται και στο αθόρυβο.
 - **Google Cloud** (προαιρετικό): κλειδί για θέση από Wi-Fi. Χωρίς αυτό χρησιμοποιείται η δωρεάν beaconDB.
 
-**Στον υπολογιστή:** [Node.js](https://nodejs.org) 20 ή νεότερο, [Git](https://git-scm.com) και [arduino-cli](https://arduino.github.io/arduino-cli/). Όλες οι εντολές παρακάτω τρέχουν από τον φάκελο του κώδικα.
+**Στον υπολογιστή:** [Node.js](https://nodejs.org) 22.12 ή νεότερο (αν στα Windows ο installer βγάλει σφάλμα DLL, πάρε το «Standalone Binary» σε .zip), [Git](https://git-scm.com) και [arduino-cli](https://arduino.github.io/arduino-cli/). Όλες οι εντολές παρακάτω τρέχουν από τον φάκελο του κώδικα.
 
 ## 1. Κατέβασε τον κώδικα
 

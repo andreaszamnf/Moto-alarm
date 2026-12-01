@@ -42,11 +42,17 @@ github.com/Xinyuan-LilyGO/LilyGo-Modem-Series, folder dimensions/esp32; not kept
   knob against its end. The shaft goes in from the inside before the board.
 - A drill guide makes that hole in a box printed before version 8: it stands on the table
   between the strap tabs, against the switch-side wall, and guides a 3 mm pilot bit.
+- The seal (since version 11) works sideways, like a wiper: a TPU foot on the groove's floor
+  and a thin wall standing up from it, leaning a little inwards, which the lid's tongue pushes
+  outwards as it goes in beside it. It needs no squeeze from above. Version 10's flat ring had
+  to be squeezed 0.2 mm by the tongue, which takes tens of kilos with TPU, and the 1.8 mm lid
+  on four corner screws bent up between them instead: the owner's print sealed nothing. The
+  box itself did not change, so a box of version 10 takes the new lid and seal.
 
 Run it in Fusion: Utilities > Add-Ins > Scripts and Add-Ins > + > this file > Run.
 It writes the parts to print, in mm: cad/kouti.stl (the box, as it prints), cad/kapaki.stl
-(the lid, upside down, as it prints), cad/lastixo.stl (the seal for the groove, in TPU:
-a rigid plastic would not seal), and for the switch drive cad/diakoptis-axonas.stl (the shaft,
+(the lid, upside down, as it prints), cad/lastixo.stl (the seal for the groove, in TPU,
+standing on its foot: a rigid plastic would not seal), and for the switch drive cad/diakoptis-axonas.stl (the shaft,
 standing on its paddle), cad/diakoptis-lavi.stl (the lever, on its outer face),
 cad/diakoptis-rodela.stl (the washer, in TPU) and cad/odigos-trypaniou.stl (the drill guide),
 and for the SIM card cad/sim-syrtaraki.stl (the sled, on its back), cad/sim-tapa.stl (the plug,
@@ -64,7 +70,7 @@ import traceback
 import adsk.core
 import adsk.fusion
 
-VERSION = '10'
+VERSION = '11'
 
 # ---- The board, measured on LilyGO's 3D model, in the box frame -----------------------
 PCB = (0.0, 32.89, 0.0, 110.54)               # x0, x1, y0, y1; z -1.6 .. 0
@@ -110,8 +116,11 @@ STRAP_Y = (25.0, 95.0)                    # strap tab centres
 STRAP_TAB = (30.0, 7.0, 3.0)              # length along y, reach, thickness
 STRAP_SLOT = (3.2, 22.0)                  # width, length (fits a 20 mm strap or cable ties)
 GROOVE = (0.7, 1.9, 2.0)                  # seal groove on top of the walls: inset from, to, depth
-TONGUE = (0.95, 1.65, 1.2)                # lid tongue in it, leaving 0.8 mm for a seal cord
-GASKET = (0.1, 1.0)                       # TPU seal in the groove: side gap, height (squeezed 0.2)
+SEAL_FOOT = 0.6                           # the TPU seal's foot fills the groove's floor, this thick
+SEAL_FIN = (0.9, 0.4, 0.25, 0.1)          # its thin wall: outer face's inset at the foot, thickness
+                                          # (one line), lean inwards up to its top, gap under the lid
+TONGUE = (1.2, 1.8, 1.0, 0.3)             # the lid's tongue: inset from, to, height, round on its
+                                          # outer bottom edge; it pushes the wall's top 0.35 outwards
 ROUND_TOP, ROUND_BOTTOM = 1.5, 1.0        # rounded outer edges of the lid top and the box bottom
 
 # ---- Parts that only show where things go (not printed) ------------------------------
@@ -417,13 +426,53 @@ def build_base(comp):
 
 
 def build_gasket(comp):
-    """The seal: a TPU ring lying in the groove, which the lid's tongue squeezes by 0.2 mm."""
+    """The seal: a TPU foot on the groove's floor and a thin wall up from it, leaning a little
+    inwards, which the lid's tongue pushes outwards as it goes in. It seals sideways, so the lid
+    need not press it down (see the notes at the top)."""
     b = Part(comp)
     a, c, depth = GROOVE
-    side, high = GASKET
-    ring(b, Z_LID_IN - depth, a + side, c - side, high, NEW)
+    out, thick, lean, gap = SEAL_FIN
+    z = Z_LID_IN - depth
+    ring(b, z, a, c, SEAL_FOOT, NEW)
+    lean_band(b, z + SEAL_FOOT, out, out + thick, depth - SEAL_FOOT - gap, lean)
     b.body.name = 'Λάστιχο'
     return b.body
+
+
+def lean_band(b, z0, inset_a, inset_b, height, lean):
+    """A band like ring()'s, leaning inwards by `lean` over its height, joined to the part's body:
+    one tapered extrusion of the outline cut from another."""
+    ext = b.comp.features.extrudeFeatures
+    angle = math.atan2(lean, height)
+    solids = []
+    for inset in (inset_a, inset_b):
+        for sign in (1, -1):    # the taper angle's sign that shrinks the outline: checked, not assumed
+            s = b.sketch('z', z0)
+            rrect(s, X_OUT0 + inset, Y_OUT0 + inset, X_OUT1 - inset, Y_OUT1 - inset, R_OUT - inset, z0)
+            coll = adsk.core.ObjectCollection.create()
+            coll.add(profiles(s)[0])
+            inp = ext.createInput(coll, NEW)
+            way = (adsk.fusion.ExtentDirections.PositiveExtentDirection if facing(s) > 0
+                   else adsk.fusion.ExtentDirections.NegativeExtentDirection)
+            inp.setOneSideExtent(adsk.fusion.DistanceExtentDefinition.create(V(height)), way,
+                                 adsk.core.ValueInput.createByReal(sign * angle))
+            f = ext.add(inp)
+            bb = f.bodies.item(0).boundingBox
+            if (bb.maxPoint.x - bb.minPoint.x) * 10 < X_OUT1 - X_OUT0 - 2 * inset + 1e-3 and \
+                    bb.maxPoint.z * 10 > z0 + height - 1e-3:
+                solids.append(f.bodies.item(0))
+                break
+            f.deleteMe()
+            s.deleteMe()
+        else:
+            raise RuntimeError('a tapered extrusion would not lean inwards')
+    comb = b.comp.features.combineFeatures
+    for target, tool, op in ((solids[0], solids[1], CUT), (b.body, solids[0], JOIN)):
+        tools = adsk.core.ObjectCollection.create()
+        tools.add(tool)
+        ci = comb.createInput(target, tools)
+        ci.operation = op
+        comb.add(ci)
 
 
 def build_lid(comp):
@@ -431,9 +480,11 @@ def build_lid(comp):
     b.box(X_OUT0, X_OUT1, Y_OUT0, Y_OUT1, Z_LID_IN, Z_TOP, NEW, R_OUT)
     b.body.name = 'Καπάκι'
 
-    # tongue that presses into the seal on top of the walls
-    a, c, h = TONGUE
+    # tongue that goes into the groove beside the seal's thin wall and pushes it outwards; its
+    # rounded outer edge leads the wall's top out of the way
+    a, c, h, r = TONGUE
     ring(b, Z_LID_IN - h, a, c, h, JOIN)
+    round_edges(comp, b.body, Z_LID_IN - h, r)
 
     # plugs down to the bosses, screw holes and countersinks
     b.holes(BOSSES, PLUG_D, BOSS_TOP, Z_LID_IN, JOIN)
@@ -888,6 +939,32 @@ def clashes(design, parts, refs):
     return found
 
 
+def section(root, occs, y_cut):
+    """Copies of the parts with everything at y < y_cut cut away, in a component of their own
+    (its occurrence is returned, to delete after the picture)."""
+    tb = adsk.fusion.TemporaryBRepManager.get()
+    temp = new_comp(root, 'Τομή')
+    comp = temp.component
+    feat = comp.features.baseFeatures.add()
+    feat.startEdit()
+    try:
+        for occ in occs:
+            body = occ.bRepBodies.item(0)
+            copy = tb.copy(body)
+            bb = copy.boundingBox
+            x0, x1, z0, z1 = bb.minPoint.x - 1, bb.maxPoint.x + 1, bb.minPoint.z - 1, bb.maxPoint.z + 1
+            y0, y1 = bb.minPoint.y - 1, y_cut / 10.0
+            cut = tb.createBox(adsk.core.OrientedBoundingBox3D.create(
+                adsk.core.Point3D.create((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2),
+                adsk.core.Vector3D.create(1, 0, 0), adsk.core.Vector3D.create(0, 1, 0),
+                x1 - x0, y1 - y0, z1 - z0))
+            tb.booleanOperation(copy, cut, adsk.fusion.BooleanTypes.DifferenceBooleanType)
+            comp.bRepBodies.add(copy, feat).appearance = body.appearance
+    finally:
+        feat.finishEdit()
+    return temp
+
+
 def paint(app, design, body, *words):
     """Give a body the first library appearance whose name has all the words."""
     for lib_name in ('Fusion Appearance Library', 'Fusion 360 Appearance Library'):
@@ -1027,10 +1104,16 @@ def build():
             bb.minPoint.z * 10, bb.maxPoint.z * 10, bb.minPoint.x * 10, bb.maxPoint.x * 10))
     found = clashes(design, [base, lid], refs)
     print('Clashes:', found if found else 'none')
-    a, c, _ = GROOVE
-    side, high = GASKET
-    print('Gasket: %.1f mm wide in the %.1f mm groove, %.1f mm high; squeezed by the lid:' % (
-        c - a - 2 * side, c - a, high), clashes(design, [gasket], [base, lid]) or 'nothing')
+    a, c, depth = GROOVE
+    out_, thick, lean, top_gap = SEAL_FIN
+    push = out_ + thick + lean - TONGUE[0]
+    print('Seal: a %.2f mm wall on a %.1f mm foot in the %.1f mm groove, %.2f mm tall, leaning %.2f mm '
+          'inwards; the tongue (%.1f mm deep) pushes its top %.2f mm outwards, which leaves it %.2f mm '
+          'from the groove\'s outer wall; the tongue %.2f mm off the groove\'s inner wall' % (
+              thick, SEAL_FOOT, c - a, depth - SEAL_FOOT - top_gap, lean, TONGUE[2], push,
+              out_ + lean - push - a, c - TONGUE[1]))
+    print('Seal against the box:', clashes(design, [gasket], [base]) or 'nothing',
+          '; against the lid (its tongue pushing the wall):', clashes(design, [gasket], [lid]) or 'nothing')
     print('ADXL345 to the 4G strip %.0f mm, to its fed end %.0f mm, to the modem %.0f mm' % distances())
 
     # the switch drive: where its hole is, how far it turns, and what it meets
@@ -1163,6 +1246,20 @@ def build():
     closeup(app, os.path.join(out, 'fotagogos.png'), (LIGHT_LED[0] - 30, LIGHT_LED[1] - 70, -60),
             (31.0, LIGHT_LED[1], -3.0), 40)
     show([base, lid, tapa], True)
+
+    # the seal, cut across the middle of the long USB-C side wall: with the lid on (the tongue
+    # overlaps the seal's wall by what it pushes it), and with the lid off
+    show(everything, False)
+    xw, zs, cut_y = X_OUT0 + 1.3, Z_LID_IN - 0.8, (Y_OUT0 + Y_OUT1) / 2
+    for name, occs in (('7-tomi-lastixou', [base, gasket, lid]), ('8-tomi-lastixou-anoixto', [base, gasket])):
+        try:
+            temp = section(root, occs, cut_y)
+        except Exception as e:
+            print('No section picture: %s' % e)
+            break
+        closeup(app, os.path.join(out, 'v%s-%s.png' % (VERSION, name)), (xw, cut_y - 100, zs), (xw, cut_y, zs), 7)
+        temp.deleteMe()
+    show(everything, True)
 
     target = (cx, cy, cz)
     iso = (cx + 250, cy - 300, cz + 220)

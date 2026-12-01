@@ -33,7 +33,7 @@ import { LOAN_SPEED_CHOICES, setLoan } from './loan.js';
 import { morningSummary } from './morning.js';
 import { getStore } from './store.js';
 import { checkGoogleKey, takeGoogleLookup, validGoogleKey, wifiLocate } from './wifiloc.js';
-import { FW_PART_MAX, validVersion } from './firmware.js';
+import { FW_PART_MAX, compareVersions, validVersion, wipeIsFor, wipeReply } from './firmware.js';
 import {
   ServiceError,
   checkServiceReminders,
@@ -159,8 +159,23 @@ async function latestFirmware(env) {
   }
 }
 
+// The erasing program, when it is meant for the board that sent this report (see wipeReply). Looked up
+// only for a board that is behind the newest firmware, so the board on the bike costs no extra read.
+async function wipeFor(env, report, latest) {
+  const running = report?.fw;
+  if (!env.FIRMWARE || !validVersion(running) || !validVersion(latest?.v) || compareVersions(running, latest.v) >= 0) return null;
+  try {
+    const wipe = await env.FIRMWARE.get('fw/wipe', { type: 'json', cacheTtl: 60 });
+    return wipeIsFor(wipe, running) ? wipe : null;
+  } catch (err) {
+    console.error('firmware store', err);
+    return null;
+  }
+}
+
 // A part of a firmware image, for the board only. The image holds the device key, so it is never public.
-async function firmwarePart(url, env) {
+// The end of one is noted (kv 'fw_fetched'): the board has the whole of it.
+async function firmwarePart(url, env, store) {
   const v = url.searchParams.get('v');
   const from = Number(url.searchParams.get('from'));
   const len = Number(url.searchParams.get('len'));
@@ -170,6 +185,7 @@ async function firmwarePart(url, env) {
   const image = env.FIRMWARE ? await env.FIRMWARE.get(`fw/${v}.bin`, { type: 'arrayBuffer', cacheTtl: 300 }) : null;
   if (!image) throw new HttpError(404, 'no_firmware');
   if (from >= image.byteLength) throw new HttpError(416, 'bad_range');
+  if (from + len >= image.byteLength) await store.set('fw_fetched', { v, at: Date.now() });
   return new Response(image.slice(from, Math.min(from + len, image.byteLength)), {
     headers: { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' },
   });
@@ -264,6 +280,8 @@ async function route(request, env, ctx) {
     if (!(await secretsEqual(bearerToken(request), env.DEVICE_KEY))) throw new HttpError(401, 'unauthorized');
     const report = await readJson(request);
     const firmware = await latestFirmware(env);
+    const wipe = await wipeFor(env, report, firmware);
+    if (wipe) return json(await wipeReply({ store, report, wipe, now: Date.now() }));
     return json(
       await handleReport({
         store,
@@ -280,7 +298,7 @@ async function route(request, env, ctx) {
 
   if (request.method === 'GET' && path === '/api/device/firmware') {
     if (!(await secretsEqual(bearerToken(request), env.DEVICE_KEY))) throw new HttpError(401, 'unauthorized');
-    return firmwarePart(url, env);
+    return firmwarePart(url, env, store);
   }
 
   if (request.method === 'POST' && path === '/api/login') return login(request, env, store);

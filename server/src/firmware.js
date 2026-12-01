@@ -45,6 +45,43 @@ export async function firmwareOffer({ store, latest, running, reason, alarmActiv
   return { v: latest.v, size: latest.size, sig: latest.sig };
 }
 
+// A board on its way out (back to the shop, sold) is told to erase itself: instead of an update it gets
+// firmware/wipe, published by tools/publish-wipe.mjs as { v, size, sig, only }. It goes only to a board
+// that runs exactly the version `only`, and that board gets nothing else from this server: no Wi-Fi
+// passwords, no emergency contact. Its reports change nothing either, because the owner's other board
+// shares its key and its place here. Kept only for whoever looks whether it got through (kv 'wipe_seen').
+export const WIPE_MAX_OFFERS = 10;
+const WIPE_CHECKIN_S = 120; // a download that failed is tried again this soon
+
+export const wipeIsFor = (wipe, running) =>
+  Boolean(wipe && validVersion(wipe.v) && wipe.size > 0 && typeof wipe.sig === 'string' && validVersion(running) && wipe.only === running);
+
+export async function wipeReply({ store, report, wipe, now }) {
+  const seen = (await store.get('wipe_seen')) ?? {};
+  const pct = typeof report?.batt?.pct === 'number' ? report.batt.pct : null;
+  // On a low cell the board would not install it: such a report does not use up an offer.
+  const low = pct !== null && pct < FW_MIN_BATTERY && report?.ext !== true;
+  const offer = !low && (seen.offers ?? 0) < WIPE_MAX_OFFERS;
+  const text = (s) => (typeof s === 'string' ? s.slice(0, 80) : null);
+  await store.set('wipe_seen', {
+    first: seen.first ?? now,
+    last: now,
+    reports: (seen.reports ?? 0) + 1,
+    offers: (seen.offers ?? 0) + (offer ? 1 : 0),
+    reason: text(report?.reason),
+    via: text(report?.via),
+    pct,
+    otaErr: text(report?.otaErr),
+  });
+  return {
+    armed: false,
+    track: false,
+    checkin: WIPE_CHECKIN_S,
+    t: Math.floor(now / 1000),
+    ...(offer ? { update: { v: wipe.v, size: wipe.size, sig: wipe.sig } } : {}),
+  };
+}
+
 /**
  * Notes in the history what happened to an update: the board now runs the new version, or it kept
  * the old one after every try.

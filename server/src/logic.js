@@ -4,7 +4,7 @@
 import { crashReply, crashView, shortName } from './crash.js';
 import { compareVersions, firmwareEvents, firmwareOffer, validVersion } from './firmware.js';
 import { endLoan, loanNews, loanView } from './loan.js';
-import { endRide, hasMovedOff, normalizePoints, rideSeconds, rideView, trackRide } from './rides.js';
+import { dropGlitches, endRide, hasMovedOff, normalizePoints, reachable, rideSeconds, rideView, trackRide } from './rides.js';
 import { GOOGLE_PER_MONTH, googleUsage, normalizeWifi } from './wifiloc.js';
 
 export const DEFAULTS = Object.freeze({
@@ -131,6 +131,33 @@ function normalizeWifiFail(w) {
     // the scan (201 = not there at all, 0 = no answer in time, -1 = not tried), for diagnosis.
     ...(Array.isArray(w.kr) ? { kr: w.kr.slice(0, 2).map(finite).filter((r) => r !== null) } : {}),
   };
+}
+
+// Firmware 1.9.1 on: what went wrong over 4G since a report last got through, kept in the board's
+// flash so that a restart or a power cut does not lose it ("nl"). On 2026-11-28 the board did not
+// reach the server for three hours, and why went with the restart that brought it back.
+// n: failed 4G reports, why: how the last ended ("nonet", "nosim", "stuck", "http 714 1s", ...),
+// t1/t2: the first and last (unix seconds; missing while the board's clock was not set);
+// cut: 4G reports cut short by a power cut or a restart, cutAt: when the last began, cutRst: the reset
+// reason after it (1 power on, 9 brownout, ...); stuck: the modem was on but silent and was switched
+// off and on, stuckOk: of those, how often it answered then.
+function normalizeNetlog(nl, now) {
+  if (!nl || typeof nl !== 'object') return null;
+  const count = (v) => (Number.isInteger(v) && v > 0 && v < 100_000 ? v : 0);
+  const time = (v) => (Number.isFinite(v) && v > 1.6e9 && v * 1000 <= now + 60_000 ? v * 1000 : null);
+  const log = {
+    n: count(nl.n),
+    why: typeof nl.why === 'string' && nl.why ? nl.why.slice(0, 28) : null,
+    first: time(nl.t1),
+    last: time(nl.t2),
+    cut: count(nl.cut),
+    cutAt: time(nl.cutAt),
+    cutRst: count(nl.cutRst) || null,
+    stuck: count(nl.stuck),
+    stuckOk: count(nl.stuckOk),
+    at: now,
+  };
+  return log.n || log.cut || log.stuck ? log : null;
 }
 
 export function alarmText(reason, metres) {
@@ -359,6 +386,23 @@ async function locateByWifi(store, accessPoints, geolocate, now) {
   return found;
 }
 
+// A single GPS fix the bike cannot have reached from `ref` (see dropGlitches) is held back as a
+// glitch: armed, it would sound a "moved" alarm thousands of kilometres off. The board is asked for
+// another (handleReport). Should that one agree with it, `ref` was the wrong one, or the bike really
+// went far while the board had no GPS: a wrong position kept by mistake must not shut out the true
+// ones, least of all while a thief rides off. A parked board answers at its next check-in, so the
+// second fix may come a quarter of an hour later, or half an hour with «Χαμηλή κατανάλωση».
+async function believableFix(store, fix, ref) {
+  if (!ref || reachable(ref, fix)) return true;
+  const doubt = await store.get('gps_doubt');
+  if (doubt && fix.ts > doubt.ts && reachable(doubt, fix)) {
+    await store.set('gps_doubt', null);
+    return true;
+  }
+  await store.set('gps_doubt', { ts: fix.ts, lat: fix.lat, lon: fix.lon });
+  return false;
+}
+
 /**
  * Handles one report from the device and returns its instructions.
  * report: { reason, fix?, pts?: [[t, lat, lon, kmh]], wifi?: [{ m, s }], batt?: { pct, mv }, rssi?, tilt?, moving? }
@@ -381,14 +425,28 @@ export async function handleReport({
   await runAutomation({ store, now, notify });
   const { armed: armedBefore, alarm, pending, settings } = await loadState(store);
   const reason = typeof report?.reason === 'string' ? report.reason.slice(0, 20) : 'report';
+  // GPS glitches stay out (dropGlitches), measured from the last GPS position kept.
+  const lastFix = await store.get('last_fix');
+  const gpsBefore = lastFix && lastFix.src !== 'wifi' ? lastFix : null;
+  // While riding: GPS points every few seconds since the last report (the fix is the newest).
+  const sentPoints = normalizePoints(report?.pts, now);
+  const points = dropGlitches(sentPoints, gpsBefore);
+  const glitches = new Set(sentPoints.filter((p) => !points.includes(p)).map((p) => p.ts));
   let fix = normalizeFix(report?.fix, now);
+  if (fix && !(await believableFix(store, fix, points.at(-1) ?? gpsBefore))) {
+    glitches.add(fix.ts);
+    fix = null;
+    // Another position settles it: the board takes one at its next report.
+    if (!pending.locate) {
+      pending.locate = now;
+      await store.set('pending', pending);
+    }
+  }
   if (!fix) {
     // No GPS (a garage, a van): a rough position from the Wi-Fi around the bike, if a service knows it.
     const found = await locateByWifi(store, normalizeWifi(report?.wifi), geolocate, now);
     if (found) fix = { ts: now, lat: found.lat, lon: found.lon, acc: found.acc, speed: null, src: 'wifi' };
   }
-  // While riding: GPS points every few seconds since the last report (the fix is the newest).
-  const points = normalizePoints(report?.pts, now);
   const batt = normalizeBattery(report?.batt);
   const running = validVersion(report?.fw) ? report.fw : null;
 
@@ -428,6 +486,10 @@ export async function handleReport({
     // Firmware 1.9.0 on: how its last request over 4G that went out went wrong, sent with the next
     // report that gets through ("none 120s …": no answer in 2 minutes, then what else the modem said).
     hw: typeof report?.hw === 'string' ? { text: report.hw.slice(0, 80), at: now } : deviceBefore?.hw ?? null,
+    // GPS glitches left out (dropGlitches): how many so far, and when the last one came.
+    gpsGlitch: glitches.size ? { n: (deviceBefore?.gpsGlitch?.n ?? 0) + glitches.size, at: now } : deviceBefore?.gpsGlitch ?? null,
+    // Firmware 1.9.1 on: why reports over 4G did not get through (normalizeNetlog), kept until newer comes.
+    netlog: normalizeNetlog(report?.nl, now) ?? deviceBefore?.netlog ?? null,
     // The check-in interval this reply gives it (below): the next report is due by then.
     told: deviceBefore?.told ?? null,
   };
